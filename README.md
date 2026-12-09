@@ -30,4 +30,4 @@ Python 3.11+, `pip install -r requirements.txt`.
 - Прайс 10 услуг по последним скриншотам 2ГИС. Цены «от» суммируются как нижняя граница. Тёмная фирменная тема, текстовый логотип-заглушка.
 
 ## Public GitHub Pages
-Static demo: run `python scripts/build_pages.py` and serve dist. GitHub Actions deploys the same UI with browser-local mock booking, demo masters and admin password demo. No real server or shared data; never enter real personal data. Enable repository Settings → Pages → Source: GitHub Actions once if not configured. Production Flask app remains unchanged.
+Static demo: run `python scripts/build_pages.py` and serve dist. GitHub Pages is configured to publish main / root. The root index.html and static/demo-catalog.js are generated demo entry points; update them alongside templates/catalog changes (scripts/build_pages.py). Browser-local mock booking, demo masters and admin password demo. No real server or shared data; never enter real personal data. Production Flask app remains unchanged.
