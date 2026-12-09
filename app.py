@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 from flask import Flask, request, session, jsonify, render_template, abort
 
-SERVICES = {"haircut": "Мужская стрижка", "haircut_beard": "Стрижка + борода"}
+from catalog import MAIN, EXTRAS, SERVICES, quote
 BRANCHES = {"marx": "Карла Маркса, 90", "krasrab": "Красноярский рабочий, 118"}
 ACTIVE = ("new", "confirmed")
 TRANSITIONS = {"new": {"confirmed", "rejected"}, "confirmed": {"completed", "rejected"}}
@@ -19,7 +19,7 @@ def create_app(config=None):
                       ADMIN_PASSWORD=os.getenv("BARBER_ADMIN_PASSWORD"), DAILY_CAPACITY=int(os.getenv("BARBER_DAILY_CAPACITY", "1")),
                       TZ=os.getenv("BARBER_TZ", "Asia/Krasnoyarsk"), SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_SECURE=os.getenv("BARBER_HTTPS") == "1",
-                      MAX_CONTENT_LENGTH=16384, MASTERS=json.loads(os.getenv("BARBER_MASTERS", "{}")))
+                      MAX_CONTENT_LENGTH=16384, MASTERS=json.loads(os.getenv("BARBER_MASTERS", "{}")), DEMO_MASTERS=os.getenv("BARBER_DEMO_MASTERS","1")=="1")
     if config:
         app.config.update(config)
     if not app.config["SECRET_KEY"] or not app.config["ADMIN_PASSWORD"] or app.config["DAILY_CAPACITY"] < 1:
@@ -59,6 +59,9 @@ def create_app(config=None):
         c.execute("INSERT OR IGNORE INTO branch_blocks SELECT 'marx',date FROM blocks")
         c.execute("INSERT OR IGNORE INTO branch_blocks SELECT 'krasrab',date FROM blocks")
         c.execute("DELETE FROM blocks")
+        cols={r["name"] for r in c.execute("PRAGMA table_info(bookings)")}
+        for col,definition in (("extras_json","TEXT NOT NULL DEFAULT '[]'"),("total","INTEGER"),("from_price","INTEGER"),("requested_barber","INTEGER")):
+            if col not in cols: c.execute(f"ALTER TABLE bookings ADD COLUMN {col} {definition}")
 
     def branch_value(value):
         if not isinstance(value,str) or value not in BRANCHES:
@@ -67,7 +70,9 @@ def create_app(config=None):
 
     def masters(branch):
         items = app.config["MASTERS"].get(branch, [])
-        return [{"id": x["id"], "name": x["name"]} for x in items]
+        if not items and app.config["DEMO_MASTERS"]:
+            items=[{"id": -1 if branch=="marx" else -2,"name":"Тестовый мастер","demo":True}]
+        return [{"id": x["id"], "name": x["name"], "demo": bool(x.get("demo",False))} for x in items]
 
     def today():
         return datetime.now(ZoneInfo(app.config["TZ"])).date()
@@ -107,11 +112,42 @@ def create_app(config=None):
         if not session.get("admin"):
             abort(403, "Требуется вход администратора")
 
-    def remaining(c, d, branch):
+    def candidates(c,d,branch,barber=None,duration=60):
         if c.execute("SELECT 1 FROM branch_blocks WHERE branch=? AND date=?", (branch,d)).fetchone():
-            return 0
-        count = c.execute("SELECT COUNT(*) FROM bookings WHERE branch=? AND date=? AND status IN ('new','confirmed')", (branch,d)).fetchone()[0]
-        return max(0, app.config["DAILY_CAPACITY"] - count)
+            return []
+        ids=[m["id"] for m in masters(branch) if barber is None or m["id"]==barber]
+        # Also protect shared masters across branches, including a master's first booking here.
+        bookings=list(c.execute("SELECT branch,barber_id,start_minute,duration_minutes FROM bookings WHERE date=? AND status IN ('new','confirmed')",(d,)))
+        now=datetime.now(ZoneInfo(app.config["TZ"]))
+        slots=[]
+        for start in range(540,1260-duration+1,30):
+            if d==now.date().isoformat() and start<=now.hour*60+now.minute:
+                continue
+            available=[]
+            for mid in ids:
+                conflict=False
+                for r in bookings:
+                    if r["barber_id"]!=mid and not (r["branch"]==branch and r["barber_id"] is None):
+                        continue
+                    if r["start_minute"] is None or (start<r["start_minute"]+r["duration_minutes"] and start+duration>r["start_minute"]):
+                        conflict=True
+                        break
+                if not conflict: available.append(mid)
+            if available: slots.append({"start":start,"masters":available})
+        return slots
+
+    def barber_value(branch,value):
+        if value is None or value=="": return None
+        if type(value) is not int or value not in {x["id"] for x in masters(branch)}:
+            abort(400,"Мастер недоступен в этом филиале")
+        return value
+
+    def order_quote(p):
+        try: return quote(p.get("service"),p.get("extras",[]))
+        except ValueError as e: abort(400,str(e))
+
+    def public_slots(c,d,branch,barber,duration):
+        return [{"start":s["start"],"count":len(s["masters"])} for s in candidates(c,d,branch,barber,duration)]
 
     def rows(c, sql, args=()):
         return [dict(r) for r in c.execute(sql, args)]
@@ -151,32 +187,59 @@ def create_app(config=None):
         branch = branch_value(request.args.get("branch","marx"))
         with db() as c:
             dates = [(today() + timedelta(days=i)).isoformat() for i in range(150)]
-            return jsonify([{"date": d, "remaining": remaining(c, d, branch)} for d in dates])
+            return jsonify([{"date": d, "remaining": len(candidates(c,d,branch))} for d in dates])
+
+    @app.get("/api/catalog")
+    def catalog():
+        return jsonify(main=MAIN,extras=EXTRAS)
+
+    @app.get("/api/slots")
+    def slots():
+        branch=branch_value(request.args.get("branch"))
+        d=date_value(request.args.get("date"))
+        raw=request.args.get("barber","")
+        try: barber=barber_value(branch,int(raw) if raw else None)
+        except ValueError: abort(400,"Некорректный мастер")
+        with db() as c:
+            return jsonify(public_slots(c,d,branch,barber,60))
+
+    @app.post("/api/quote")
+    def estimate():
+        p=payload()
+        q=order_quote(p)
+        branch=branch_value(p.get("branch"))
+        d=date_value(p.get("date"))
+        barber=barber_value(branch,p.get("barber_id"))
+        with db() as c:
+            q["slots"]=public_slots(c,d,branch,barber,q["duration_minutes"])
+        return jsonify(q)
 
     @app.post("/api/bookings")
     def booking():
-        p = payload()
-        d = date_value(p.get("date"))
-        branch = branch_value(p.get("branch"))
-        barber = p.get("barber_id")
-        if barber is not None and (type(barber) is not int or barber not in {x["id"] for x in masters(branch)}):
-            abort(400,"Мастер недоступен в этом филиале")
-        service = p.get("service")
-        if not isinstance(service, str) or service not in SERVICES:
-            abort(400, "Выберите услугу")
-        name, comment = text_value(p,"name",80), text_value(p,"comment",500,False)
+        p=payload()
+        d=date_value(p.get("date"))
+        branch=branch_value(p.get("branch"))
+        barber=barber_value(branch,p.get("barber_id"))
+        q=order_quote(p)
+        start=p.get("start_minute")
+        if type(start) is not int or start%30 or not 540<=start<=1200:
+            abort(400,"Выберите время")
+        name,comment=text_value(p,"name",80),text_value(p,"comment",500,False)
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
-            if not remaining(c,d,branch):
-                abort(409, "День уже занят")
-            i = c.execute("INSERT INTO bookings(owner,date,service,name,comment,branch,barber_id) VALUES(?,?,?,?,?,?,?)",
-                          (owner(),d,service,name,comment,branch,barber)).lastrowid
-        return jsonify(id=i, status="new"), 201
+            match=next((x for x in candidates(c,d,branch,barber,q["duration_minutes"]) if x["start"]==start),None)
+            if not match: abort(409,"Это окно уже недоступно для выбранных услуг. Выберите другое время.")
+            # Deterministic assignment: least booked eligible master, then stable ID.
+            def load(mid):
+                return c.execute("SELECT COALESCE(SUM(duration_minutes),0) FROM bookings WHERE date=? AND barber_id=? AND status IN ('new','confirmed')",(d,mid)).fetchone()[0],mid
+            assigned=min(match["masters"],key=load)
+            i=c.execute("INSERT INTO bookings(owner,date,service,name,comment,branch,barber_id,requested_barber,start_minute,duration_minutes,extras_json,total,from_price) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(owner(),d,p["service"],name,comment,branch,assigned,barber,start,q["duration_minutes"],json.dumps(p.get("extras",[])),q["total"],int(q["from_price"]))).lastrowid
+        return jsonify(id=i,status="new",barber_id=assigned,total=q["total"],duration_minutes=q["duration_minutes"]),201
 
     @app.get("/api/bookings")
     def mine():
         with db() as c:
-            return jsonify(rows(c,"SELECT id,date,service,status,duration_minutes,branch,barber_id FROM bookings WHERE owner=? ORDER BY date DESC,id DESC",(owner(),)))
+            return jsonify(rows(c,"SELECT id,date,service,status,duration_minutes,branch,barber_id,requested_barber,start_minute,extras_json,total,from_price FROM bookings WHERE owner=? ORDER BY date DESC,id DESC",(owner(),)))
 
     @app.post("/api/bookings/<int:i>/cancel")
     def cancel(i):
@@ -225,7 +288,7 @@ def create_app(config=None):
     def dashboard():
         admin()
         with db() as c:
-            return jsonify(bookings=rows(c,"SELECT * FROM bookings ORDER BY date,id"),
+            return jsonify(bookings=rows(c,"SELECT * FROM bookings ORDER BY date,start_minute,id"),
                            messages=rows(c,"SELECT * FROM messages ORDER BY id"),
                            reviews=rows(c,"SELECT id,rating,text,approved FROM reviews ORDER BY id DESC"))
 
