@@ -1,0 +1,11 @@
+:root{--accent:#302b27;--gold:#ab8757;--surface-warm:#ebe5db;--bg:#f5f2ec;--hero-height:clamp(220px,48vw,340px)}
+.hero,.hero-fallback{background:radial-gradient(ellipse at 75% 15%,#70614d,#302b27 55%,#161411)}
+.hero-fallback{font-family:var(--display);font-size:clamp(35px,8vw,60px);letter-spacing:.04em}
+.hero-fallback small{color:#e5d6be;font:14px var(--font);letter-spacing:.15em}
+.house-tabs{position:static;background:var(--surface-warm);border-radius:16px;min-height:60px}
+.house-tabs button[aria-selected=true]{background:var(--accent)}
+.nav button{font-size:11px;min-width:0;padding:6px 2px}.nav{gap:2px;padding-inline:4px}
+.day-tile{min-height:90px}.day-tile.unavailable{opacity:.55}
+#status{min-height:1em}.stack{display:grid;gap:12px}.action-row{display:flex;gap:8px;flex-wrap:wrap}.action-row button{flex:1;min-height:42px}
+.admin-tabs{display:flex;gap:8px;overflow:auto}.admin-tabs button{white-space:nowrap;min-height:40px}
+@media(min-width:780px){main{border-inline:1px solid var(--line)}}
