@@ -28,3 +28,6 @@ Python 3.11+, `pip install -r requirements.txt`.
 - Сервер считает чек, перепроверяет длительность и доступность в транзакции SQLite BEGIN IMMEDIATE. Любой мастер означает объединение слотов с автоматическим назначением наименее загруженного доступного мастера. Не раскрываются данные других клиентов. Старые заявки без времени блокируют соответствующего мастера/филиал на день. Завершённые и отменённые записи не резервируют окна.
 - В тестовом режиме при отсутствии списка мастеров есть один явно обозначенный тестовый мастер на филиал; BARBER_DEMO_MASTERS=0 отключает их. BARBER_MASTERS задаёт фактических мастеров; пока предполагается одинаковый рабочий график без перерывов, реальные графики не подключены. Лимит дня из сборки 2 заменён проверкой интервалов.
 - Прайс 10 услуг по последним скриншотам 2ГИС. Цены «от» суммируются как нижняя граница. Тёмная фирменная тема, текстовый логотип-заглушка.
+
+## Public GitHub Pages
+Static demo: run `python scripts/build_pages.py` and serve dist. GitHub Actions deploys the same UI with browser-local mock booking, demo masters and admin password demo. No real server or shared data; never enter real personal data. Enable repository Settings → Pages → Source: GitHub Actions once if not configured. Production Flask app remains unchanged.
