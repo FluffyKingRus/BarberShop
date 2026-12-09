@@ -1,4 +1,5 @@
 import os
+import json
 import secrets
 import sqlite3
 import hmac
@@ -8,6 +9,7 @@ from contextlib import contextmanager
 from flask import Flask, request, session, jsonify, render_template, abort
 
 SERVICES = {"haircut": "Мужская стрижка", "haircut_beard": "Стрижка + борода"}
+BRANCHES = {"marx": "Карла Маркса, 90", "krasrab": "Красноярский рабочий, 118"}
 ACTIVE = ("new", "confirmed")
 TRANSITIONS = {"new": {"confirmed", "rejected"}, "confirmed": {"completed", "rejected"}}
 
@@ -17,7 +19,7 @@ def create_app(config=None):
                       ADMIN_PASSWORD=os.getenv("BARBER_ADMIN_PASSWORD"), DAILY_CAPACITY=int(os.getenv("BARBER_DAILY_CAPACITY", "1")),
                       TZ=os.getenv("BARBER_TZ", "Asia/Krasnoyarsk"), SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_SECURE=os.getenv("BARBER_HTTPS") == "1",
-                      MAX_CONTENT_LENGTH=16384)
+                      MAX_CONTENT_LENGTH=16384, MASTERS=json.loads(os.getenv("BARBER_MASTERS", "{}")))
     if config:
         app.config.update(config)
     if not app.config["SECRET_KEY"] or not app.config["ADMIN_PASSWORD"] or app.config["DAILY_CAPACITY"] < 1:
@@ -48,6 +50,24 @@ def create_app(config=None):
         CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, rating INTEGER NOT NULL, text TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0);
         """)
+
+        # Migrate existing demo records without deleting them.
+        if "branch" not in {r["name"] for r in c.execute("PRAGMA table_info(bookings)")}:
+            c.execute("ALTER TABLE bookings ADD COLUMN branch TEXT NOT NULL DEFAULT 'marx'")
+        c.execute("CREATE INDEX IF NOT EXISTS bookings_branch_date ON bookings(branch,date,status)")
+        c.execute("CREATE TABLE IF NOT EXISTS branch_blocks (branch TEXT NOT NULL, date TEXT NOT NULL, PRIMARY KEY(branch,date))")
+        c.execute("INSERT OR IGNORE INTO branch_blocks SELECT 'marx',date FROM blocks")
+        c.execute("INSERT OR IGNORE INTO branch_blocks SELECT 'krasrab',date FROM blocks")
+        c.execute("DELETE FROM blocks")
+
+    def branch_value(value):
+        if not isinstance(value,str) or value not in BRANCHES:
+            abort(400,"Выберите филиал")
+        return value
+
+    def masters(branch):
+        items = app.config["MASTERS"].get(branch, [])
+        return [{"id": x["id"], "name": x["name"]} for x in items]
 
     def today():
         return datetime.now(ZoneInfo(app.config["TZ"])).date()
@@ -87,10 +107,10 @@ def create_app(config=None):
         if not session.get("admin"):
             abort(403, "Требуется вход администратора")
 
-    def remaining(c, d):
-        if c.execute("SELECT 1 FROM blocks WHERE date=?", (d,)).fetchone():
+    def remaining(c, d, branch):
+        if c.execute("SELECT 1 FROM branch_blocks WHERE branch=? AND date=?", (branch,d)).fetchone():
             return 0
-        count = c.execute("SELECT COUNT(*) FROM bookings WHERE date=? AND status IN ('new','confirmed')", (d,)).fetchone()[0]
+        count = c.execute("SELECT COUNT(*) FROM bookings WHERE branch=? AND date=? AND status IN ('new','confirmed')", (branch,d)).fetchone()[0]
         return max(0, app.config["DAILY_CAPACITY"] - count)
 
     def rows(c, sql, args=()):
@@ -122,32 +142,41 @@ def create_app(config=None):
         owner()
         return render_template("index.html", csrf=csrf())
 
+    @app.get("/api/branches")
+    def branches():
+        return jsonify([{"id": k, "name": v, "masters": masters(k)} for k,v in BRANCHES.items()])
+
     @app.get("/api/calendar")
     def calendar():
+        branch = branch_value(request.args.get("branch","marx"))
         with db() as c:
             dates = [(today() + timedelta(days=i)).isoformat() for i in range(150)]
-            return jsonify([{"date": d, "remaining": remaining(c, d)} for d in dates])
+            return jsonify([{"date": d, "remaining": remaining(c, d, branch)} for d in dates])
 
     @app.post("/api/bookings")
     def booking():
         p = payload()
         d = date_value(p.get("date"))
+        branch = branch_value(p.get("branch"))
+        barber = p.get("barber_id")
+        if barber is not None and (type(barber) is not int or barber not in {x["id"] for x in masters(branch)}):
+            abort(400,"Мастер недоступен в этом филиале")
         service = p.get("service")
         if not isinstance(service, str) or service not in SERVICES:
             abort(400, "Выберите услугу")
         name, comment = text_value(p,"name",80), text_value(p,"comment",500,False)
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
-            if not remaining(c,d):
+            if not remaining(c,d,branch):
                 abort(409, "День уже занят")
-            i = c.execute("INSERT INTO bookings(owner,date,service,name,comment) VALUES(?,?,?,?,?)",
-                          (owner(),d,service,name,comment)).lastrowid
+            i = c.execute("INSERT INTO bookings(owner,date,service,name,comment,branch,barber_id) VALUES(?,?,?,?,?,?,?)",
+                          (owner(),d,service,name,comment,branch,barber)).lastrowid
         return jsonify(id=i, status="new"), 201
 
     @app.get("/api/bookings")
     def mine():
         with db() as c:
-            return jsonify(rows(c,"SELECT id,date,service,status,duration_minutes FROM bookings WHERE owner=? ORDER BY date DESC,id DESC",(owner(),)))
+            return jsonify(rows(c,"SELECT id,date,service,status,duration_minutes,branch,barber_id FROM bookings WHERE owner=? ORDER BY date DESC,id DESC",(owner(),)))
 
     @app.post("/api/bookings/<int:i>/cancel")
     def cancel(i):
@@ -216,12 +245,12 @@ def create_app(config=None):
     @app.post("/api/admin/blocks")
     def block():
         admin()
-        p=payload(); d=date_value(p.get("date"))
+        p=payload(); d=date_value(p.get("date")); branch=branch_value(p.get("branch"))
         with db() as c:
             if p.get("blocked")=="1":
-                c.execute("INSERT OR IGNORE INTO blocks VALUES(?)",(d,))
+                c.execute("INSERT OR IGNORE INTO branch_blocks VALUES(?,?)",(branch,d))
             elif p.get("blocked")=="0":
-                c.execute("DELETE FROM blocks WHERE date=?",(d,))
+                c.execute("DELETE FROM branch_blocks WHERE branch=? AND date=?",(branch,d))
             else: abort(400,"Некорректное действие")
         return jsonify(ok=True)
 
